@@ -49,6 +49,36 @@ class JsonProductoRepositorio implements ProductoRepositorio
         );
     }
 
+    /**
+     * Ejecuta una modificación bajo un bloqueo exclusivo entre procesos.
+     *
+     * @param  callable(array<int, array<string, mixed>>): array<int, array<string, mixed>>  $modificacion
+     */
+    private function modificarConBloqueo(callable $modificacion): array
+    {
+        $directorio = dirname($this->ruta);
+        if (! is_dir($directorio)) {
+            mkdir($directorio, 0775, true);
+        }
+
+        $bloqueo = fopen($this->ruta.'.lock', 'c');
+        if ($bloqueo === false) {
+            throw new \RuntimeException('No se pudo abrir el bloqueo del catálogo.');
+        }
+
+        try {
+            flock($bloqueo, LOCK_EX);
+            $filas = $this->cargar();
+            $filas = $modificacion($filas);
+            $this->guardar($filas);
+
+            return $filas;
+        } finally {
+            flock($bloqueo, LOCK_UN);
+            fclose($bloqueo);
+        }
+    }
+
     /** @return array<int, Producto> */
     public function todos(): array
     {
@@ -79,51 +109,56 @@ class JsonProductoRepositorio implements ProductoRepositorio
     /** Crea una fila nueva y devuelve el producto construido. */
     public function crear(array $datos): Producto
     {
-        $filas = $this->cargar();
-        $ids = array_column($filas, 'id');
-        $id = $ids === [] ? 1 : max($ids) + 1;
-        $fila = [
-            'id' => $id,
-            'nombre' => $datos['nombre'],
-            'categoria' => $datos['categoria'],
-            'precio' => (float) $datos['precio'],
-            'stock' => (int) $datos['stock'],
-            'peso_g' => (int) $datos['peso_g'],
-        ];
-        $filas[] = $fila;
-        $this->guardar($filas);
+        $filaCreada = null;
+        $this->modificarConBloqueo(function (array $filas) use ($datos, &$filaCreada): array {
+            $ids = array_column($filas, 'id');
+            $id = $ids === [] ? 1 : max($ids) + 1;
+            $filaCreada = [
+                'id' => $id,
+                'nombre' => $datos['nombre'],
+                'categoria' => $datos['categoria'],
+                'precio' => (float) $datos['precio'],
+                'stock' => (int) $datos['stock'],
+                'peso_g' => (int) $datos['peso_g'],
+            ];
+            $filas[] = $filaCreada;
 
-        return Producto::desdeArray($fila);
+            return $filas;
+        });
+
+        return Producto::desdeArray($filaCreada);
     }
 
     /** Actualiza precio y stock u otros datos de una fila existente. */
     public function actualizar(int $id, array $datos): void
     {
-        $filas = array_map(function (array $fila) use ($id, $datos): array {
-            if ((int) $fila['id'] !== $id) {
+        $this->modificarConBloqueo(function (array $filas) use ($id, $datos): array {
+            return array_map(function (array $fila) use ($id, $datos): array {
+                if ((int) $fila['id'] !== $id) {
+                    return $fila;
+                }
+
+                $fila['nombre'] = $datos['nombre'];
+                $fila['categoria'] = $datos['categoria'];
+                $fila['precio'] = (float) $datos['precio'];
+                $fila['stock'] = (int) $datos['stock'];
+                $fila['peso_g'] = (int) $datos['peso_g'];
+
                 return $fila;
-            }
-
-            $fila['nombre'] = $datos['nombre'];
-            $fila['categoria'] = $datos['categoria'];
-            $fila['precio'] = (float) $datos['precio'];
-            $fila['stock'] = (int) $datos['stock'];
-            $fila['peso_g'] = (int) $datos['peso_g'];
-
-            return $fila;
-        }, $this->cargar());
-
-        $this->guardar($filas);
+            }, $filas);
+        });
     }
 
     /** Elimina la fila con el identificador indicado. */
     public function eliminar(int $id): void
     {
-        $filas = array_filter(
-            $this->cargar(),
-            fn (array $fila): bool => (int) $fila['id'] !== $id
-        );
+        $this->modificarConBloqueo(function (array $filas) use ($id): array {
+            $filas = array_filter(
+                $filas,
+                fn (array $fila): bool => (int) $fila['id'] !== $id
+            );
 
-        $this->guardar(array_values($filas));
+            return array_values($filas);
+        });
     }
 }
